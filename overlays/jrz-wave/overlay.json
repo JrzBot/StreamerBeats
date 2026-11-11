@@ -1,0 +1,17 @@
+{
+  "id": "jrz-wave",
+  "name": "Wave",
+  "version": "1.4",
+  "author": "JrzBot",
+  "description": "Static red wave progress with Cider and Local Music metadata/artwork. Local progress reads directly from the JrzRequest Browser Source audio element.",
+  "entry": "index.html",
+  "width": 700,
+  "height": 200,
+  "supports": {
+    "artwork": true,
+    "progress": true,
+    "requester": true,
+    "sourceBadge": true,
+    "localMusic": true
+  }
+}

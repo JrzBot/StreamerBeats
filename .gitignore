@@ -1,0 +1,45 @@
+# Runtime and personal state
+ui-settings.json
+requests.db
+overlay-theme.txt
+*.log
+*.raw
+
+# Credentials / local environment
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Backups
+*.bak
+*.backup
+*.backup-*
+*.before-*
+full-backups/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Node
+node_modules/
+dist/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Local content
+music/
+local-music/
+cache/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

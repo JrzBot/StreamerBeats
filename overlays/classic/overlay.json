@@ -1,0 +1,17 @@
+{
+  "id": "classic",
+  "name": "Classic",
+  "version": "2.0",
+  "author": "JrzBot",
+  "description": "Classic red and charcoal Now Playing card.",
+  "entry": "index.html",
+  "width": 520,
+  "height": 150,
+  "supports": {
+    "artwork": true,
+    "progress": true,
+    "requester": true,
+    "sourceBadge": true,
+    "localMusic": true
+  }
+}

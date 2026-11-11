@@ -1,0 +1,17 @@
+{
+  "id": "compact",
+  "name": "Compact Bar",
+  "version": "2.0",
+  "author": "JrzBot",
+  "description": "Short horizontal compact overlay.",
+  "entry": "index.html",
+  "width": 520,
+  "height": 106,
+  "supports": {
+    "artwork": true,
+    "progress": true,
+    "requester": true,
+    "sourceBadge": true,
+    "localMusic": true
+  }
+}

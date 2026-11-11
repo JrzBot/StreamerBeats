@@ -1,0 +1,17 @@
+{
+  "id": "jrz-spectrum",
+  "name": "Spectrum",
+  "version": "1.3",
+  "author": "JrzBot",
+  "description": "16-band reactive spectrum with Cider and Local Music metadata/artwork. Local progress reads directly from the JrzRequest Browser Source audio element.",
+  "entry": "index.html",
+  "width": 700,
+  "height": 240,
+  "supports": {
+    "artwork": true,
+    "audioSpectrum": true,
+    "requester": true,
+    "sourceBadge": true,
+    "localMusic": true
+  }
+}

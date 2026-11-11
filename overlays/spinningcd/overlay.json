@@ -1,0 +1,17 @@
+{
+  "id": "spinningcd",
+  "name": "Spinning CD",
+  "version": "2.0",
+  "author": "JrzBot",
+  "description": "Circular spinning album-art overlay.",
+  "entry": "index.html",
+  "width": 540,
+  "height": 170,
+  "supports": {
+    "artwork": true,
+    "progress": true,
+    "requester": true,
+    "sourceBadge": true,
+    "localMusic": true
+  }
+}

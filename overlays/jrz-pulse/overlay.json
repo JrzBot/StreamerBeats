@@ -1,0 +1,18 @@
+{
+  "id": "jrz-pulse",
+  "name": "Pulse",
+  "version": "1.0",
+  "author": "JrzBot",
+  "description": "Artwork-forward reactive dotted waveform with green, teal, cyan and blue frequency colors.",
+  "entry": "index.html",
+  "width": 760,
+  "height": 260,
+  "supports": {
+    "artwork": true,
+    "progress": true,
+    "requester": true,
+    "sourceBadge": true,
+    "localMusic": true,
+    "audioSpectrum": true
+  }
+}

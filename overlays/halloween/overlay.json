@@ -1,0 +1,17 @@
+{
+  "id": "halloween",
+  "name": "Halloween",
+  "version": "2.0",
+  "author": "JrzBot",
+  "description": "Orange and black seasonal overlay.",
+  "entry": "index.html",
+  "width": 520,
+  "height": 150,
+  "supports": {
+    "artwork": true,
+    "progress": true,
+    "requester": true,
+    "sourceBadge": true,
+    "localMusic": true
+  }
+}
