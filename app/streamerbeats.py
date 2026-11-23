@@ -34,10 +34,12 @@ LOCAL_META_CACHE={}
 def local_track_metadata(path):
     cached=LOCAL_META_CACHE.get(path)
     if cached is not None: return cached
-    result={'title':Path(path).stem,'artist':'','album':'','art':None}
+    result={'title':Path(path).stem,'artist':'','album':'','art':None,'duration':0.0}
     try:
         from mutagen import File as MutagenFile
         audio=MutagenFile(path)
+        info=getattr(audio,'info',None)
+        result['duration']=max(0.0,float(getattr(info,'length',0.0) or 0.0))
         tags=getattr(audio,'tags',None)
         def tag_text(*keys):
             if not tags: return ''
@@ -99,6 +101,7 @@ LOCAL_MUSIC_LOCK=threading.RLock()
 LOCAL_MUSIC={
     'folder':'','tracks':[],'queue':[],'queue_index':-1,'track_index':-1,
     'playing':False,'paused':False,'volume':0.75,'revision':0,
+    'dashboard_position':0.0,'dashboard_started_at':0.0,'dashboard_duration':0.0,
     'cider_was_playing':False,'pause_cider':True,'resume_cider':True,
 }
 LOCAL_EXTENSIONS={'.mp3','.wav','.ogg','.m4a','.aac','.flac'}
@@ -125,12 +128,28 @@ def local_music_play(index):
         if was and LOCAL_MUSIC['pause_cider']:
             try: api('/playback/pause','POST',{})
             except Exception: pass
-        LOCAL_MUSIC['track_index']=int(index); LOCAL_MUSIC['queue_index']=int(index); LOCAL_MUSIC['playing']=True; LOCAL_MUSIC['paused']=False; LOCAL_MUSIC['revision']+=1
+        info=local_track_info(int(index)) or {}
+        LOCAL_MUSIC['track_index']=int(index); LOCAL_MUSIC['queue_index']=int(index); LOCAL_MUSIC['playing']=True; LOCAL_MUSIC['paused']=False
+        LOCAL_MUSIC['dashboard_position']=0.0
+        LOCAL_MUSIC['dashboard_started_at']=time.monotonic()
+        LOCAL_MUSIC['dashboard_duration']=max(0.0,float(info.get('duration',0.0) or 0.0))
+        LOCAL_MUSIC['revision']+=1
         return local_music_snapshot()
 def local_music_toggle():
     with LOCAL_MUSIC_LOCK:
         if LOCAL_MUSIC['track_index']<0: return None
-        LOCAL_MUSIC['paused']=not LOCAL_MUSIC['paused']; LOCAL_MUSIC['playing']=not LOCAL_MUSIC['paused']; LOCAL_MUSIC['revision']+=1
+        if not LOCAL_MUSIC['paused']:
+            started=float(LOCAL_MUSIC.get('dashboard_started_at',0.0) or 0.0)
+            if started>0:
+                LOCAL_MUSIC['dashboard_position']+=max(0.0,time.monotonic()-started)
+            LOCAL_MUSIC['dashboard_started_at']=0.0
+            LOCAL_MUSIC['paused']=True
+            LOCAL_MUSIC['playing']=False
+        else:
+            LOCAL_MUSIC['dashboard_started_at']=time.monotonic()
+            LOCAL_MUSIC['paused']=False
+            LOCAL_MUSIC['playing']=True
+        LOCAL_MUSIC['revision']+=1
         return local_music_snapshot()
 def local_music_step(delta):
     with LOCAL_MUSIC_LOCK:
@@ -142,7 +161,9 @@ def local_music_step(delta):
 def local_music_stop(resume=True):
     with LOCAL_MUSIC_LOCK:
         should_resume=bool(resume and LOCAL_MUSIC['resume_cider'] and LOCAL_MUSIC['cider_was_playing'])
-        LOCAL_MUSIC['playing']=False; LOCAL_MUSIC['paused']=False; LOCAL_MUSIC['track_index']=-1; LOCAL_MUSIC['revision']+=1; LOCAL_MUSIC['cider_was_playing']=False
+        LOCAL_MUSIC['playing']=False; LOCAL_MUSIC['paused']=False; LOCAL_MUSIC['track_index']=-1
+        LOCAL_MUSIC['dashboard_position']=0.0; LOCAL_MUSIC['dashboard_started_at']=0.0; LOCAL_MUSIC['dashboard_duration']=0.0
+        LOCAL_MUSIC['revision']+=1; LOCAL_MUSIC['cider_was_playing']=False
     if should_resume:
         try: api('/playback/play','POST',{})
         except Exception: pass
@@ -891,7 +912,8 @@ const eyebrow=document.querySelector('.eyebrow');if(eyebrow)eyebrow.textContent=
 const newTitle=d.title||'Nothing playing';if(title.textContent!==newTitle){{title.classList.remove('scroll');title.textContent=newTitle;requestAnimationFrame(()=>{{if('{extra_settings.get('overlay_animation','Scroll long titles')}'!='None'&&title.scrollWidth>title.parentElement.clientWidth)title.classList.add('scroll')}})}}
 artist.textContent=[d.artist,d.album].filter(Boolean).join(' / ');requester.textContent=d.requester?'Requested by '+d.requester:'';
 if(d.artwork){{art.src=d.artwork;art.style.opacity='1';art.style.background='#000'}}else{{art.removeAttribute('src');art.style.opacity='0';art.style.background='transparent'}}
-fill.style.width=d.local?'0%':((d.position/(d.duration||1))*100)+'%';time.textContent=d.local?'Local file':fmt(d.position)+' / '+fmt(d.duration)
+if(d.local){{try{{const pa=window.parent&&window.parent.document&&window.parent.document.getElementById('localAudio');if(pa&&Number.isFinite(pa.duration)&&pa.duration>0){{d.position=Number.isFinite(pa.currentTime)?pa.currentTime:0;d.duration=pa.duration}}}}catch(_e){{}}}}
+fill.style.width=((d.position/(d.duration||1))*100)+'%';time.textContent=fmt(d.position)+' / '+fmt(d.duration)
 }}catch(e){{document.body.style.opacity='0'}}}}
 update();setInterval(update,750);</script></body></html>"""
 
@@ -1189,7 +1211,7 @@ class App(QMainWindow):
             btn=QPushButton(label); btn.setObjectName('transportButton'); btn.setMinimumWidth(82); btn.clicked.connect(callback); tb.addWidget(btn)
         tb.addStretch(1); self.transport_bar=transport; outer.addWidget(transport)  # # STREAMERBEATS_HIDE_GLOBAL_TRANSPORT_COMPACT_V1
         self.log=QTextEdit(); self.log.setReadOnly(True); self.log.setMaximumHeight(110); outer.addWidget(self.log)
-        self.setStyleSheet(STYLE); self.apply_compact_view(bool(self.ui_settings.get('compact_view',False))); self.refresh(); self.timer=QTimer(self); self.timer.timeout.connect(self.refresh); self.timer.start(3000); self.spectrum_timer=QTimer(self); self.spectrum_timer.timeout.connect(self.refresh_art_spectrum); self.spectrum_timer.start(66)
+        self.setStyleSheet(STYLE); self.apply_compact_view(bool(self.ui_settings.get('compact_view',False))); self.refresh(); self.timer=QTimer(self); self.timer.timeout.connect(self.refresh); self.timer.start(3000); self.spectrum_timer=QTimer(self); self.spectrum_timer.timeout.connect(self.refresh_art_spectrum); self.spectrum_timer.start(66); self.local_dashboard_timer=QTimer(self); self.local_dashboard_timer.timeout.connect(lambda: self.refresh_dashboard_source() if self.local_music_active() else None); self.local_dashboard_timer.start(100)
         self.nowplaying_monitor_initialized=False; self.last_announced_song_id=None
         self.chat_timer=QTimer(self); self.chat_timer.timeout.connect(self.monitor_now_playing_chat); self.chat_timer.start(2500)
 
@@ -1221,6 +1243,17 @@ class App(QMainWindow):
         if self.local_music_active():
             with LOCAL_SEEK_CONTROL_LOCK:
                 LOCAL_SEEK_CONTROL['delta']=float(seconds); LOCAL_SEEK_CONTROL['revision']+=1
+            with LOCAL_MUSIC_LOCK:
+                pos=float(LOCAL_MUSIC.get('dashboard_position',0.0) or 0.0)
+                started=float(LOCAL_MUSIC.get('dashboard_started_at',0.0) or 0.0)
+                if LOCAL_MUSIC.get('playing') and started>0:
+                    pos+=max(0.0,time.monotonic()-started)
+                total=float(LOCAL_MUSIC.get('dashboard_duration',0.0) or 0.0)
+                pos=max(0.0,pos+float(seconds))
+                if total>0:
+                    pos=min(pos,total)
+                LOCAL_MUSIC['dashboard_position']=pos
+                LOCAL_MUSIC['dashboard_started_at']=time.monotonic() if LOCAL_MUSIC.get('playing') else 0.0
         else: self.seek_relative(seconds)
 
     def refresh_dashboard_source(self):
@@ -1230,8 +1263,22 @@ class App(QMainWindow):
         self.artist.setText(str(track.get('artist') or ''))
         self.album.setText(str(track.get('album') or ''))
         self.requested_by.setText('LOCAL MUSIC')
-        # Local audio timing remains owned by the Browser Source; imported overlays show exact progress.
-        self.progress.setValue(0); self.progress.setFormat('Local Music')
+        with LOCAL_MUSIC_LOCK:
+            pos=float(LOCAL_MUSIC.get('dashboard_position',0.0) or 0.0)
+            started=float(LOCAL_MUSIC.get('dashboard_started_at',0.0) or 0.0)
+            total=float(LOCAL_MUSIC.get('dashboard_duration',0.0) or 0.0)
+            if LOCAL_MUSIC.get('playing') and started>0:
+                pos+=max(0.0,time.monotonic()-started)
+            if total>0:
+                pos=min(pos,total)
+
+        value=int((pos/total)*1000) if total>0 else 0
+        label=f'{duration(pos*1000)} / {duration(total*1000)}' if total>0 else 'Loading...'
+        self.progress.setValue(value)
+        self.progress.setFormat(label)
+        if hasattr(self,'compact_progress'):
+            self.compact_progress.setValue(value)
+            self.compact_progress.setFormat(label)
         art=str(track.get('artwork') or '')
         if art:
             try:
@@ -1740,6 +1787,49 @@ class App(QMainWindow):
         try:
             if not bool(self.ui_settings.get('announce_now_playing',True)):
                 return
+
+            # Announce Local Music track changes before checking Cider.
+            local = local_music_snapshot()
+            local_track = local.get('track') or {}
+            local_active = bool(
+                local_track and
+                (local.get('playing') or local.get('paused'))
+            )
+
+            if local_active:
+                title = str(
+                    local_track.get('title')
+                    or local_track.get('file')
+                    or ''
+                ).strip()
+                artist = str(local_track.get('artist') or '').strip()
+                track_index = int(local.get('trackIndex', -1))
+                filename = str(local_track.get('file') or '')
+                sid = f'local:{track_index}:{filename}'
+
+                if not self.nowplaying_monitor_initialized:
+                    self.nowplaying_monitor_initialized = True
+                    self.last_announced_song_id = sid
+                    return
+
+                if not title or sid == self.last_announced_song_id:
+                    return
+
+                self.last_announced_song_id = sid
+                message = f'Now Playing: {title}' + (
+                    f' by {artist}' if artist else ''
+                )
+                status, result = firebot_chat(message)
+
+                if status not in (200, 204):
+                    self.log.append(
+                        f'Now Playing chat announcement failed: '
+                        f'{result.get("error", result)}'
+                    )
+                else:
+                    self.log.append(f'Chat announcement: {message}')
+                return
+
             code,playing_payload=api('/playback/is-playing')
             playing=False
             if code==200:
@@ -1794,7 +1884,9 @@ class App(QMainWindow):
             if hasattr(self,'art'):
                 self.art.clear(); self.art.setText('♫')
         self._dashboard_was_local=local_active
-        _,now=self.call('/playback/now-playing',quiet=True); self.update_now(now or {})
+        # Do not let Cider metadata overwrite the dashboard while Local Music is active.
+        if not local_active:
+            _,now=self.call('/playback/now-playing',quiet=True); self.update_now(now or {})
         _,queue=self.call('/playback/queue',quiet=True); self.update_cider_queue(queue or {})
         self.update_local()
         self.refresh_dashboard_source()
