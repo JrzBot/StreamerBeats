@@ -249,7 +249,10 @@ def api(path, method='GET', body=None):
     t=token()
     if not t: raise RuntimeError('Cider token not found in the keyring.')
     data=json.dumps(body).encode() if body is not None else None
-    req=urllib.request.Request(BASE+path,data=data,method=method,headers={'apptoken':t,'Content-Type':'application/json'})
+    headers={'apptoken':t}
+    if body is not None:
+        headers['Content-Type']='application/json'
+    req=urllib.request.Request(BASE+path,data=data,method=method,headers=headers)
     try:
         with urllib.request.urlopen(req,timeout=7) as r:
             raw=r.read().decode(); return r.status, json.loads(raw) if raw else {}
@@ -557,7 +560,7 @@ def firebot_wrongsong(payload=None):
         for index in range(current_index+1 if current_index>=0 else 0,len(queue)):
             item_id,item_title,item_artist=queue_details(queue[index])
             if (wanted_id and item_id and item_id==wanted_id) or (wanted_title and item_title.casefold()==wanted_title and (not wanted_artist or item_artist.casefold()==wanted_artist)):
-                remove_index=index; break
+                remove_index=index+1; break
         if remove_index is None:
             raise RuntimeError(f'Found the StreamerBeats request for {title or "Unknown song"}, but the matching song was not found in Cider Up Next.')
         remove_code,_=api('/playback/queue/remove-by-index','POST',{'index':remove_index})
@@ -576,37 +579,213 @@ def song_request_status():
     enabled=bool(request_control_settings().get('requests_enabled',True))
     return {'ok':True,'enabled':enabled,'message':('Song requests are OPEN.' if enabled else 'Song requests are CLOSED.')}
 
-# STREAMERBEATS_REQUESTS_PLAYLIST_QUEUE_FIX_V1
+# STREAMERBEATS_REQUESTS_FIFO_QUEUE_FIX_V7
 def firebot_request(payload):
+    import time as _time
+
     username=str(payload.get('username') or payload.get('requester') or 'viewer').strip()[:80]
     query=str(payload.get('query') or payload.get('song') or '').strip()[:300]
     mode='next' if str(payload.get('mode','later')).lower()=='next' else 'later'
+
     song=resolve_song(query)
     validate_request_controls(song,username)
     was_playing=cider_is_playing()
+
+    # Snapshot requests that were already waiting before this request.
+    conn=sqlite3.connect(DB,timeout=3)
+    try:
+        existing_rows=conn.execute(
+            "SELECT song_id FROM requests "
+            "WHERE status='queued' ORDER BY id"
+        ).fetchall()
+
+        existing_request_ids=[
+            re.sub(r'[^0-9]','',str(row[0] or ''))
+            for row in existing_rows
+            if row and row[0]
+        ]
+    finally:
+        conn.close()
+
     if was_playing:
-        # Viewer song requests must enter Cider's actual upcoming queue even
-        # when an Apple Music playlist is currently supplying playback.
-        # play-later can land behind the playlist's existing future items, so
-        # use play-next for chat requests. Multiple queued requests are rebuilt
-        # immediately below to preserve their original request order.
+        # play-next puts the request ahead of Cider's normal upcoming music.
+        # Afterward, move it behind requests already waiting.
         endpoint='/playback/play-next'
         action='queued'
     else:
         endpoint='/playback/play-item'
         action='playing'
-    code,_=api(endpoint,'POST',{'type':'songs','id':str(song['id'])})
+
+    code,_=api(
+        endpoint,
+        'POST',
+        {'type':'songs','id':str(song['id'])}
+    )
+
     accepted=code in (200,204)
     status=action if accepted else 'failed'
-    conn=sqlite3.connect(DB,timeout=3)
-    try:
-        conn.execute('INSERT INTO requests(song_id,title,artist,requester,source_url,status) VALUES(?,?,?,?,?,?)',(song['id'],song.get('title',''),song.get('artist',''),username,song.get('url',query),status)); conn.commit()
-    finally: conn.close()
+
     if not accepted:
         raise RuntimeError('Cider did not accept the request.')
-    title=song.get('title') or song['id']; artist=song.get('artist') or 'Unknown artist'
+
+    def queue_song_id(raw):
+        if not isinstance(raw,dict):
+            return ''
+
+        attrs=raw.get('attributes')
+        if not isinstance(attrs,dict):
+            attrs={}
+
+        play=attrs.get('playParams')
+        if not isinstance(play,dict):
+            play={}
+
+        raw_play=raw.get('playParams')
+        if not isinstance(raw_play,dict):
+            raw_play={}
+
+        value=(
+            play.get('catalogId')
+            or play.get('id')
+            or raw_play.get('catalogId')
+            or raw_play.get('id')
+            or raw.get('songId')
+            or raw.get('id')
+            or ''
+        )
+
+        return re.sub(r'[^0-9]','',str(value))
+
+    # When music is already playing, preserve FIFO request order.
+    if was_playing and existing_request_ids:
+        new_song_id=re.sub(r'[^0-9]','',str(song['id']))
+        queue=[]
+        new_zero_index=None
+
+        # Cider may need a moment before the new play-next item appears.
+        for _attempt in range(10):
+            queue_code,queue_payload=api('/playback/queue')
+
+            if queue_code==200:
+                queue=flatten_queue(queue_payload)
+                new_zero_index=None
+
+                # GET /queue includes the currently playing track.
+                # play-next places the newly inserted request immediately
+                # after that current item. Do not select an older duplicate
+                # of the same song farther down the playlist.
+                current_zero_index=None
+
+                for index,raw in enumerate(queue):
+                    attrs=raw.get('attributes',{}) if isinstance(raw,dict) else {}
+
+                    if (
+                        isinstance(attrs,dict)
+                        and 'currentPlaybackTime' in attrs
+                    ):
+                        current_zero_index=index
+                        break
+
+                candidate_index=(
+                    current_zero_index+1
+                    if current_zero_index is not None
+                    else 0
+                )
+
+                if (
+                    candidate_index<len(queue)
+                    and queue_song_id(queue[candidate_index])==new_song_id
+                ):
+                    # Accept only the newly inserted play-next copy.
+                    # An older copy of this song may already exist farther
+                    # down Cider's playlist.
+                    new_zero_index=candidate_index
+                    break
+
+                # Cider has not exposed the newly inserted copy yet.
+                # Keep polling instead of selecting an older duplicate.
+                new_zero_index=None
+
+            _time.sleep(0.15)
+
+        if new_zero_index is None:
+            raise RuntimeError(
+                'Cider accepted the request, but the new song did not '
+                'appear in the queue in time.'
+            )
+
+        remaining=list(existing_request_ids)
+        existing_block_count=0
+
+        # Count only existing StreamerBeats requests immediately following
+        # the newly prepended request. Stop at normal Cider playlist music.
+        for index in range(new_zero_index+1,len(queue)):
+            item_id=queue_song_id(queue[index])
+
+            try:
+                match_index=remaining.index(item_id)
+            except ValueError:
+                break
+
+            remaining.pop(match_index)
+            existing_block_count+=1
+
+        if existing_block_count:
+            # Cider's move indexes are relative to visible Up Next,
+            # even though GET /queue also includes the current track.
+            # play-next always places the new request at Up Next position 1.
+            start_index=1
+            destination_index=existing_block_count+1
+
+            move_code,_=api(
+                '/playback/queue/move-to-position',
+                'POST',
+                {
+                    'startIndex':start_index,
+                    'destinationIndex':destination_index,
+                    'returnQueue':False
+                }
+            )
+
+            if move_code not in (200,204):
+                raise RuntimeError(
+                    'Cider accepted the request, but could not move it '
+                    'behind the earlier viewer requests.'
+                )
+
+    # Record the request only after Cider queue placement succeeds.
+    conn=sqlite3.connect(DB,timeout=3)
+    try:
+        conn.execute(
+            'INSERT INTO requests'
+            '(song_id,title,artist,requester,source_url,status) '
+            'VALUES(?,?,?,?,?,?)',
+            (
+                song['id'],
+                song.get('title',''),
+                song.get('artist',''),
+                username,
+                song.get('url',query),
+                status
+            )
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    title=song.get('title') or song['id']
+    artist=song.get('artist') or 'Unknown artist'
     suffix='Now playing.' if action=='playing' else 'Added to Up Next.'
-    return {'ok':True,'song':song,'requester':username,'mode':mode,'action':action,'started':action=='playing','message':f"Added {title} by {artist} for @{username}. {suffix}"}
+
+    return {
+        'ok':True,
+        'song':song,
+        'requester':username,
+        'mode':mode,
+        'action':action,
+        'started':action=='playing',
+        'message':f"Added {title} by {artist} for @{username}. {suffix}"
+    }
 
 # STREAMERBEATS_SRPAUSE_SRPLAY_V1
 def firebot_srpause(payload=None):
@@ -1951,7 +2130,7 @@ class App(QMainWindow):
 
             # Normalize each queue item to stable comparison/display values.
             normalized=[]
-            for raw in items or []:
+            for queue_pos,raw in enumerate(items or [],1):
                 if not isinstance(raw,dict): continue
                 attrs=raw.get('attributes') if isinstance(raw.get('attributes'),dict) else {}
                 play=attrs.get('playParams') if isinstance(attrs.get('playParams'),dict) else {}
@@ -1959,7 +2138,7 @@ class App(QMainWindow):
                 title=str(attrs.get('name') or raw.get('name') or raw.get('title') or '').strip()
                 artist=str(attrs.get('artistName') or raw.get('artistName') or raw.get('artist') or '').strip()
                 ident=str(play.get('catalogId') or play.get('id') or raw.get('songId') or raw.get('id') or '').strip()
-                if title: normalized.append({'id':ident,'title':title,'artist':artist,'raw':raw})
+                if title: normalized.append({'id':ident,'title':title,'artist':artist,'raw':raw,'queue_index':queue_pos})
 
             # Current Cider item. This is authoritative for the cut point.
             _,now=self.call('/playback/now-playing',quiet=True)
@@ -1989,7 +2168,7 @@ class App(QMainWindow):
                 text=f"{number:02d}  {x['title']}"
                 if x['artist']: text+=f"\n      {x['artist']}"
                 item=QListWidgetItem(text)
-                item.setData(Qt.UserRole,x['raw'])
+                item.setData(Qt.UserRole,x['queue_index'])
                 self.cider_queue.addItem(item)
         except Exception as e:
             if hasattr(self,'log'): self.log.append(f'Cider Up Next refresh failed: {e}')
@@ -2037,7 +2216,7 @@ class App(QMainWindow):
         item=self.cider_queue.currentItem()
         if item: self.call('/playback/queue/remove-by-index','POST',{'index':item.data(Qt.UserRole)}); self.refresh()
     def clear_cider(self):
-        if QMessageBox.question(self,'Clear queue','Clear all items from Cider Up Next?')==QMessageBox.Yes: self.call('/playback/queue/clear-queue','POST'); self.refresh()
+        if QMessageBox.question(self,'Clear queue','Clear all items from Cider Up Next?')==QMessageBox.Yes: self.call('/playback/queue/clear-queue','POST',{}); self.refresh()
     def set_requests_from_main(self,enabled):
         result=set_song_requests_enabled(enabled)
         if hasattr(self,'requests_enabled'):
