@@ -662,8 +662,42 @@ def firebot_request(payload):
         queue=[]
         new_zero_index=None
 
+        def current_queue_index(queue):
+            # /playback/now-playing is authoritative; queue entries can carry
+            # stale currentPlaybackTime values from earlier playback.
+            try:
+                now_code,now_payload=api('/playback/now-playing')
+                if now_code!=200: return None
+                now_info=info_obj(_decode_json_value(now_payload))
+                if not isinstance(now_info,dict): return None
+                now_params=_decode_json_value(now_info.get('playParams')) or {}
+                if not isinstance(now_params,dict): now_params={}
+                now_id=re.sub(r'[^0-9]','',str(
+                    now_params.get('catalogId')
+                    or now_params.get('id')
+                    or now_info.get('songId')
+                    or ''
+                ))
+                if not now_id: return None
+                try: now_time=float(now_info.get('currentPlaybackTime'))
+                except (TypeError,ValueError): now_time=None
+            except Exception:
+                return None
+
+            matches=[i for i,raw in enumerate(queue) if queue_song_id(raw)==now_id]
+            if len(matches)==1: return matches[0]
+            if len(matches)>1 and now_time is not None:
+                timed=[]
+                for i in matches:
+                    attrs=queue[i].get('attributes') if isinstance(queue[i],dict) else None
+                    try: timed.append((abs(float(attrs['currentPlaybackTime'])-now_time),i))
+                    except (TypeError,ValueError,KeyError): pass
+                if timed: return min(timed)[1]
+            return None
+
         # Cider may need a moment before the new play-next item appears.
-        for _attempt in range(10):
+        _deadline=_time.monotonic()+4.0
+        while _time.monotonic()<_deadline:
             queue_code,queue_payload=api('/playback/queue')
 
             if queue_code==200:
@@ -674,17 +708,19 @@ def firebot_request(payload):
                 # play-next places the newly inserted request immediately
                 # after that current item. Do not select an older duplicate
                 # of the same song farther down the playlist.
-                current_zero_index=None
+                current_zero_index=current_queue_index(queue)
 
-                for index,raw in enumerate(queue):
-                    attrs=raw.get('attributes',{}) if isinstance(raw,dict) else {}
+                # Fallback only when now-playing cannot be matched to the queue.
+                if current_zero_index is None:
+                    for index,raw in enumerate(queue):
+                        attrs=raw.get('attributes',{}) if isinstance(raw,dict) else {}
 
-                    if (
-                        isinstance(attrs,dict)
-                        and 'currentPlaybackTime' in attrs
-                    ):
-                        current_zero_index=index
-                        break
+                        if (
+                            isinstance(attrs,dict)
+                            and 'currentPlaybackTime' in attrs
+                        ):
+                            current_zero_index=index
+                            break
 
                 candidate_index=(
                     current_zero_index+1
@@ -1344,6 +1380,23 @@ def db():
     c.commit(); return c
 
 def info_obj(payload): return payload.get('info',payload) if isinstance(payload,dict) else {}
+
+def update_request_lifecycle():
+    """queued -> playing when Cider reaches a request; playing -> completed when it moves on."""
+    code,payload=api('/playback/now-playing')
+    if code!=200: return
+    i=info_obj(_decode_json_value(payload)); i=i if isinstance(i,dict) else {}
+    params=_decode_json_value(i.get('playParams')) or {}; params=params if isinstance(params,dict) else {}
+    sid=re.sub(r'\D','',str(params.get('catalogId') or params.get('id') or i.get('songId') or ''))
+    if not cider_is_playing() or not sid: return
+    conn=sqlite3.connect(DB,timeout=2)
+    try:
+        conn.execute("UPDATE requests SET status='completed' WHERE status='playing' AND song_id<>?",(sid,))
+        if not conn.execute("SELECT 1 FROM requests WHERE status='playing' AND song_id=?",(sid,)).fetchone():
+            row=conn.execute("SELECT id FROM requests WHERE status='queued' AND song_id=? ORDER BY id LIMIT 1",(sid,)).fetchone()
+            if row: conn.execute("UPDATE requests SET status='playing' WHERE id=? AND status='queued'",(row[0],))
+        conn.commit()
+    finally: conn.close()
 def duration(ms):
     try: s=int(float(ms)/1000)
     except: s=0
@@ -1393,6 +1446,7 @@ class App(QMainWindow):
         self.setStyleSheet(STYLE); self.apply_compact_view(bool(self.ui_settings.get('compact_view',False))); self.refresh(); self.timer=QTimer(self); self.timer.timeout.connect(self.refresh); self.timer.start(3000); self.spectrum_timer=QTimer(self); self.spectrum_timer.timeout.connect(self.refresh_art_spectrum); self.spectrum_timer.start(66); self.local_dashboard_timer=QTimer(self); self.local_dashboard_timer.timeout.connect(lambda: self.refresh_dashboard_source() if self.local_music_active() else None); self.local_dashboard_timer.start(100)
         self.nowplaying_monitor_initialized=False; self.last_announced_song_id=None
         self.chat_timer=QTimer(self); self.chat_timer.timeout.connect(self.monitor_now_playing_chat); self.chat_timer.start(2500)
+        self.lifecycle_timer=QTimer(self); self.lifecycle_timer.timeout.connect(self.track_request_lifecycle); self.lifecycle_timer.start(2000)
 
     def call(self,path,method='GET',body=None,quiet=False):
         try: return api(path,method,body)
@@ -1962,6 +2016,9 @@ class App(QMainWindow):
             code,_=api('/playback/seek','POST',{'position':target})
             if code not in (200,204): raise RuntimeError('Cider did not accept the seek command.')
         except Exception as e: QMessageBox.warning(self,'Seek',str(e)); self.log.append(str(e))
+    def track_request_lifecycle(self):
+        try: update_request_lifecycle()
+        except Exception as e: self.log.append(f'Request lifecycle error: {e}')
     def monitor_now_playing_chat(self):
         try:
             if not bool(self.ui_settings.get('announce_now_playing',True)):
